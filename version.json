@@ -1,5 +1,6 @@
 {
-  "version": "1.8.3",
-  "download_url": "https://github.com/Eyad-Elghonemy/StudyNotes/releases/download/v1.8.3/StudyNotes_Setup.exe",
-  "notes": "v1.8.3: Visual session differentiation & fast filter chips, instantaneous cancellation with refined UX, and automated audio repair for abrupt recording closures."
+  "version": "1.8.4",
+  "download_url": "https://github.com/Eyad-Elghonemy/StudyNotes/releases/download/v1.8.4/StudyNotes_Setup.exe",
+  "sha256": "7b7dbb1823232bc3d0f26738cba88aff36860ca7920e9d96ae788951abe6a3dd",
+  "notes": "v1.8.4: Added user identity onboarding (USER_NAME & UUID) with silent active-user registration, plus Reliability & Security hardening — cryptographic SHA-256 update verification, isolated MouseWheel scroll binding, crash-resilient state backup & recovery, and thread-isolated cancellation safety."
 }
