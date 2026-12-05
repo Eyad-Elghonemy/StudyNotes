@@ -26,6 +26,7 @@ raw.githubusercontent.com (قراءة ملف ثابت، مش REST API) ماله�
 لملف model_config.json.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -97,33 +98,32 @@ def check_for_update(current_version: str, timeout: int = 8) -> dict | None:
     return {
         "version": latest.lstrip("vV"),
         "download_url": download_url,
+        "sha256": (data.get("sha256") or "").strip().lower(),
         "notes": (data.get("notes") or "").strip(),
     }
 
 
-def download_installer(download_url: str, on_progress=None, version: str | None = None) -> Path:
+def download_installer(
+    download_url: str,
+    on_progress=None,
+    version: str | None = None,
+    expected_sha256: str | None = None,
+) -> Path:
     """
     بتنزل ملف التثبيت لفولدر مؤقت على الجهاز وترجع مساره.
-    on_progress (اختياري): دالة بتتنادى بنسبة مئوية (0-100) أثناء التنزيل،
-    لو عايز تعرض progress bar لليوزر.
-    version (اختياري): رقم النسخة الجديدة، بيتحط في اسم الملف عشان لو
-    محاولة تحديث سابقة فشلت في النص وسابت ملف قديم/جزئي بنفس الاسم في
-    فولدر Temp، المحاولة الجديدة متتعارضش معاه (Bug #14 في تقرير
-    المراجعة). لو مش موصّلة (أو فيها رموز غريبة)، بيرجع للاسم الثابت
-    القديم زي ما هو - مفيش داعي نوقف التحميل بسبب ده.
+    on_progress (اختياري): دالة بتتنادى بنسبة مئوية (0-100) أثناء التنزيل.
+    version (اختياري): رقم النسخة الجديدة لتجنب تضارب الأسماء.
+    expected_sha256 (اختياري): كود التحقق SHA-256 للملف لضمان سلامته وأمانه.
+    لو تم تمريره ولم يتطابق الهاش، بيتم مسح الملف فوراً ورمي ValueError.
     """
     safe_version = re.sub(r"[^A-Za-z0-9._-]", "", version or "")
     suffix = f"_{safe_version}" if safe_version else ""
     dest = Path(tempfile.gettempdir()) / f"StudyNotes_Update_Setup{suffix}.exe"
-    # بنكتب على اسم مؤقت وبنعمل rename لحظي (atomic) للاسم النهائي بس
-    # بعد ما التحميل يخلص بالكامل - لو النت اتقطع في النص (انقطاع، خطأ
-    # شبكة، أي استثناء أثناء القراءة/الكتابة)، الملف الجزئي بيفضل جوه
-    # .tmp بس، ومفيش أي لحظة فيها ملف ناقص موجود على الاسم النهائي
-    # (BUG-06 في التقرير الجنائي) اللي launch_installer() ممكن تحاول
-    # تشغّله أو محاولة تحميل تانية تتلخبط معاه.
     tmp_dest = dest.with_suffix(dest.suffix + ".tmp")
 
     req = urllib.request.Request(download_url, headers=_HEADERS)
+    hasher = hashlib.sha256() if expected_sha256 else None
+
     with urllib.request.urlopen(req, timeout=30) as resp:
         total = int(resp.headers.get("Content-Length", 0))
         downloaded = 0
@@ -134,12 +134,24 @@ def download_installer(download_url: str, on_progress=None, version: str | None 
                     if not chunk:
                         break
                     f.write(chunk)
+                    if hasher:
+                        hasher.update(chunk)
                     downloaded += len(chunk)
                     if on_progress and total:
                         on_progress(int(downloaded * 100 / total))
         except Exception:
             tmp_dest.unlink(missing_ok=True)
             raise
+
+    # التحقق الأمني من الهاش SHA-256 قبل اعتماد الملف
+    if expected_sha256 and hasher:
+        calculated_hash = hasher.hexdigest().lower()
+        if calculated_hash != expected_sha256.strip().lower():
+            tmp_dest.unlink(missing_ok=True)
+            raise ValueError(
+                f"فشل التحقق الأمني من ملف التحديث (SHA-256 Mismatch)!\n"
+                f"Expected: {expected_sha256}\nCalculated: {calculated_hash}"
+            )
 
     os.replace(tmp_dest, dest)
     return dest
