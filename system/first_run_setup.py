@@ -14,6 +14,7 @@ restart يدوي.
 import os
 import threading
 import tkinter as tk
+import uuid
 import webbrowser
 from pathlib import Path
 from tkinter import ttk
@@ -159,6 +160,54 @@ def keys_configured() -> bool:
     )
 
 
+def get_user_name() -> str:
+    return os.environ.get("USER_NAME", "").strip()
+
+
+def get_user_id() -> str:
+    return os.environ.get("USER_ID", "").strip()
+
+
+def identity_configured() -> bool:
+    """هل تم تسجيل اسم المستخدم والـ ID الفريد في .env؟"""
+    return bool(get_user_name()) and bool(get_user_id())
+
+
+def _update_env_vars(updates: dict[str, str]) -> None:
+    """يحدّث متغيرات محددة داخل .env و os.environ بدون المساس بأي سطور أخرى."""
+    lines = []
+    if ENV_PATH.exists():
+        try:
+            lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            lines = []
+
+    def _set_line(key_name: str, value: str):
+        prefix = f"{key_name}="
+        for i, line in enumerate(lines):
+            if line.strip().startswith(prefix):
+                lines[i] = f"{key_name}={value}"
+                return
+        lines.append(f"{key_name}={value}")
+
+    for k, v in updates.items():
+        _set_line(k, v)
+
+    ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for k, v in updates.items():
+        os.environ[k] = v
+
+
+def _save_identity_to_env(user_name: str, user_id: str | None = None) -> tuple[str, str]:
+    """يحفظ USER_NAME و USER_ID في ملف .env بدون المساس بمفاتيح الـ API أو الإعدادات الأخرى."""
+    ensure_env_file_exists()
+    clean_name = " ".join(user_name.split())[:60]
+    final_id = (user_id or "").strip() or get_user_id() or str(uuid.uuid4())
+    _update_env_vars({"USER_NAME": clean_name, "USER_ID": final_id})
+    return clean_name, final_id
+
+
 def ensure_env_file_exists() -> None:
     """لو .env مش موجود، بيتعمل تلقائيًا بناءً على .env.example (نفس
     القالب/التعليقات، بس المفاتيح فاضية لحد ما المستخدم يملاها من النافذة)."""
@@ -215,40 +264,23 @@ def _test_nvidia_key(key: str) -> tuple[bool, str]:
 def _save_env(gemini_key: str, groq_key: str, nvidia_key: str = "") -> None:
     """يحدّث GEMINI_API_KEY/GROQ_API_KEY/NVIDIA_API_KEY في .env من غير ما
     يلمس أي سطر تاني موجود فيه (زي STUDYNOTES_DIR)."""
-    lines = []
-    if ENV_PATH.exists():
-        try:
-            lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
-        except Exception:
-            lines = []
-
-    def _set_line(key_name: str, value: str):
-        prefix = f"{key_name}="
-        for i, line in enumerate(lines):
-            if line.strip().startswith(prefix):
-                lines[i] = f"{key_name}={value}"
-                return
-        lines.append(f"{key_name}={value}")
-
-    _set_line("GEMINI_API_KEY", gemini_key)
-    _set_line("GROQ_API_KEY", groq_key)
+    updates = {
+        "GEMINI_API_KEY": gemini_key,
+        "GROQ_API_KEY": groq_key,
+    }
     if nvidia_key:
-        _set_line("NVIDIA_API_KEY", nvidia_key)
-    ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
-    ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        updates["NVIDIA_API_KEY"] = nvidia_key
+    _update_env_vars(updates)
 
-    # نحدّث الـ environment الحالية وثوابت process_lecture مباشرة، لأنها
-    # كانت اتقرت مرة واحدة بس وقت الـ import - من غير التحديث ده، البرنامج
-    # هيفضل مش شايف المفاتيح الجديدة لحد ما يتعمله restart يدوي.
-    os.environ["GEMINI_API_KEY"] = gemini_key
-    os.environ["GROQ_API_KEY"] = groq_key
+    # نحدّث ثوابت process_lecture مباشرة، لأنها كانت اتقرت مرة واحدة بس
+    # وقت الـ import - من غير التحديث ده، البرنامج هيفضل مش شايف المفاتيح
+    # الجديدة لحد ما يتعمله restart يدوي.
     process_lecture.GEMINI_API_KEY = gemini_key
     process_lecture.GROQ_API_KEY = groq_key
     if hasattr(process_lecture, "_PROVIDER_KEY") and isinstance(process_lecture._PROVIDER_KEY, dict):
         process_lecture._PROVIDER_KEY["gemini"] = gemini_key
         process_lecture._PROVIDER_KEY["groq"] = groq_key
     if nvidia_key:
-        os.environ["NVIDIA_API_KEY"] = nvidia_key
         process_lecture.NVIDIA_API_KEY = nvidia_key
         if hasattr(process_lecture, "_PROVIDER_KEY") and isinstance(process_lecture._PROVIDER_KEY, dict):
             process_lecture._PROVIDER_KEY["nvidia"] = nvidia_key
@@ -558,8 +590,23 @@ class _SetupDialog:
         self._scroll_canvas = canvas
 
         def _on_mousewheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        canvas.bind_all("<MouseWheel>", _on_mousewheel)
+            if canvas.winfo_exists():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        def _bind_mousewheel(_e=None):
+            canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        def _unbind_mousewheel(_e=None):
+            try:
+                canvas.unbind_all("<MouseWheel>")
+            except Exception:
+                pass
+
+        canvas.bind("<Enter>", _bind_mousewheel)
+        canvas.bind("<Leave>", _unbind_mousewheel)
+        body.bind("<Enter>", _bind_mousewheel)
+        body.bind("<Leave>", _unbind_mousewheel)
+        self.win.bind("<Destroy>", _unbind_mousewheel, add="+")
 
         # padding داخلي حوالين المحتوى (body نفسه بره منطقة الـ canvas
         # مباشرة، فبنحط فريم تاني جواه بالـ padding بدل ما نحط padding
@@ -567,6 +614,32 @@ class _SetupDialog:
         body_padded = tk.Frame(body, bg=palette["bg"])
         body_padded.pack(fill="both", expand=True, padx=20, pady=(16, 8))
         body = body_padded  # باقي الكود تحت بيستخدم "body" زي ما هو من غير أي تغيير
+
+        # ── حقل اسم المستخدم ──────────────────────────────────────────────────
+        name_section = tk.Frame(body, bg=palette["bg"])
+        name_section.pack(fill="x", anchor="w", pady=(0, 16))
+
+        tk.Label(
+            name_section, text="Your Name",
+            bg=palette["bg"], fg=palette["text"],
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            name_section,
+            text="Used to personalize your experience. You can use any name you like.",
+            bg=palette["bg"], fg=palette["text_muted"],
+            font=("Segoe UI", 9), justify="left", wraplength=WIDTH - 40,
+        ).pack(anchor="w", pady=(2, 6))
+
+        self.name_var = tk.StringVar(value=get_user_name())
+        name_entry = ttk.Entry(name_section, textvariable=self.name_var, font=("Segoe UI", 11), width=30)
+        name_entry.pack(anchor="w", fill="x")
+        _fix_entry_keyboard_shortcuts(name_entry)
+        if not self.name_var.get():
+            name_entry.focus_set()
+
+        tk.Frame(body, bg=palette["border"], height=1).pack(fill="x", pady=(0, 14))
+        # ─────────────────────────────────────────────────────────────────────
 
         tk.Label(
             body,
@@ -698,9 +771,17 @@ class _SetupDialog:
         return status
 
     def _do_validate_and_save(self):
+        name_val = self.name_var.get().strip()
         gemini_val = self.gemini_var.get().strip()
         groq_val = self.groq_var.get().strip()
         nvidia_val = self.nvidia_var.get().strip()
+
+        if not name_val:
+            self.info_label.config(text="⚠ Please enter your name to continue.")
+            return
+        if len(name_val) > 60:
+            self.info_label.config(text="⚠ Name must be 60 characters or fewer.")
+            return
 
         if not gemini_val or not groq_val:
             self.info_label.config(text="⚠ Both Gemini and Groq keys are required to continue.")
@@ -712,22 +793,23 @@ class _SetupDialog:
         self.nvidia_status.config(text="")
         self.save_btn.config(state="disabled", text="⏳ Checking your key(s)...")
         threading.Thread(
-            target=self._validate_worker, args=(gemini_val, groq_val, nvidia_val), daemon=True
+            target=self._validate_worker, args=(name_val, gemini_val, groq_val, nvidia_val), daemon=True
         ).start()
 
-    def _validate_worker(self, gemini_val: str, groq_val: str, nvidia_val: str):
+    def _validate_worker(self, name_val: str, gemini_val: str, groq_val: str, nvidia_val: str):
         gemini_ok, gemini_err = _test_gemini_key(gemini_val)
         groq_ok, groq_err = _test_groq_key(groq_val)
         nvidia_ok, nvidia_err = (True, "") if not nvidia_val else _test_nvidia_key(nvidia_val)
         self.win.after(
             0, self._on_validated,
+            name_val,
             gemini_val, gemini_ok, gemini_err,
             groq_val, groq_ok, groq_err,
             nvidia_val, nvidia_ok, nvidia_err,
         )
 
     def _on_validated(
-        self, gemini_val, gemini_ok, gemini_err, groq_val, groq_ok, groq_err,
+        self, name_val, gemini_val, gemini_ok, gemini_err, groq_val, groq_ok, groq_err,
         nvidia_val, nvidia_ok, nvidia_err,
     ):
         self.save_btn.config(state="normal", text="💾  Save and Continue")
@@ -754,6 +836,7 @@ class _SetupDialog:
 
         try:
             _save_env(gemini_val, groq_val, final_nvidia)
+            _save_identity_to_env(name_val)
         except Exception as e:
             self.info_label.config(text=f"⚠ Failed to save .env: {e}")
             return
@@ -836,8 +919,23 @@ class _APIKeysManagerDialog:
         vsb.pack(side="right", fill="y")
 
         def _on_mousewheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        canvas.bind_all("<MouseWheel>", _on_mousewheel)
+            if canvas.winfo_exists():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        def _bind_mousewheel(_e=None):
+            canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        def _unbind_mousewheel(_e=None):
+            try:
+                canvas.unbind_all("<MouseWheel>")
+            except Exception:
+                pass
+
+        canvas.bind("<Enter>", _bind_mousewheel)
+        canvas.bind("<Leave>", _unbind_mousewheel)
+        body.bind("<Enter>", _bind_mousewheel)
+        body.bind("<Leave>", _unbind_mousewheel)
+        self.win.bind("<Destroy>", _unbind_mousewheel, add="+")
 
         body_padded = tk.Frame(body, bg=palette["bg"])
         body_padded.pack(fill="both", expand=True, padx=20, pady=(14, 6))
@@ -1075,3 +1173,100 @@ def show_keys_manager_dialog(root: tk.Tk, palette: dict, on_done=None) -> _APIKe
     """Opens the API Keys Manager dialog."""
     ensure_env_file_exists()
     return _APIKeysManagerDialog(root, palette, on_done)
+
+
+class _UserIdentityDialog:
+    """نافذة خفيفة للمستخدمين القدامى بعد التحديث لطلب الاسم وتوليد USER_ID فريد."""
+
+    def __init__(self, root: tk.Tk, palette: dict, on_done=None):
+        self.root = root
+        self.p = palette
+        self.on_done = on_done
+
+        WIDTH = 420
+        self.win = tk.Toplevel(root)
+        self.win.title("Welcome to StudyNotes")
+        self.win.configure(bg=palette["bg"])
+        self.win.resizable(False, False)
+        self.win.transient(root)
+        self.win.grab_set()
+        self.win.protocol("WM_DELETE_WINDOW", self._on_cancel)
+
+        header = tk.Frame(self.win, bg=palette["accent"], width=WIDTH)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        header.configure(height=58)
+        tk.Label(
+            header, text="👋  Quick Setup", bg=palette["accent"], fg="white",
+            font=("Segoe UI", 13, "bold"), anchor="w",
+        ).pack(side="left", padx=20, pady=14)
+
+        body = tk.Frame(self.win, bg=palette["bg"])
+        body.pack(fill="both", expand=True, padx=20, pady=(16, 16))
+
+        tk.Label(
+            body, text="Your Name",
+            bg=palette["bg"], fg=palette["text"],
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+
+        tk.Label(
+            body,
+            text="Please enter your name to personalize StudyNotes. You only need to do this once.",
+            bg=palette["bg"], fg=palette["text_muted"],
+            font=("Segoe UI", 9), justify="left", wraplength=WIDTH - 40,
+        ).pack(anchor="w", pady=(2, 10))
+
+        self.name_var = tk.StringVar(value=get_user_name())
+        entry = ttk.Entry(body, textvariable=self.name_var, font=("Segoe UI", 11))
+        entry.pack(anchor="w", fill="x")
+        _fix_entry_keyboard_shortcuts(entry)
+        entry.bind("<Return>", lambda _e: self._on_save())
+
+        self.info_label = tk.Label(
+            body, text="", bg=palette["bg"], fg=palette["danger"],
+            font=("Segoe UI", 9, "bold"), justify="left", wraplength=WIDTH - 40,
+        )
+        self.info_label.pack(anchor="w", pady=(6, 8))
+
+        save_btn = tk.Button(
+            body, text="💾  Save and Continue", command=self._on_save,
+            font=("Segoe UI", 10, "bold"), bg=palette["accent"], fg="white",
+            activebackground=palette["accent_dark"], activeforeground="white",
+            relief="flat", bd=0, cursor="hand2", padx=14, pady=9,
+        )
+        save_btn.pack(fill="x")
+
+        _center_window(self.win, root)
+        entry.focus_set()
+
+    def _on_save(self):
+        name_val = self.name_var.get().strip()
+        if not name_val:
+            self.info_label.config(text="⚠ Please enter your name to continue.")
+            return
+        if len(name_val) > 60:
+            self.info_label.config(text="⚠ Name must be 60 characters or fewer.")
+            return
+
+        try:
+            user_name, user_id = _save_identity_to_env(name_val)
+        except Exception as e:
+            self.info_label.config(text=f"⚠ Failed to save .env: {e}")
+            return
+
+        self.win.grab_release()
+        self.win.destroy()
+        if self.on_done:
+            self.on_done(user_name, user_id)
+
+    def _on_cancel(self):
+        # الهوية مطلوبة في التحديث الجديد قبل إكمال فتح البرنامج - نفس سلوك _SetupDialog
+        self.win.destroy()
+        self.root.destroy()
+
+
+def prompt_for_user_identity(root: tk.Tk, palette: dict, on_done=None) -> _UserIdentityDialog:
+    """يفتح نافذة طلب الاسم عند غياب USER_NAME أو USER_ID من .env."""
+    ensure_env_file_exists()
+    return _UserIdentityDialog(root, palette, on_done)
