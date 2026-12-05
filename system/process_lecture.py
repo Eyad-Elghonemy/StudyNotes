@@ -1193,6 +1193,8 @@ def transcribe_files(
                         header = f"=== {audio_path.stem.replace('__', ' - ')} ===\n"
                         chunk = header + text + "\n\n"
                         f.write(chunk)
+                        f.flush()
+                        os.fsync(f.fileno())
                         ranges[audio_path.name] = [cursor, cursor + len(chunk)]
                         cursor += len(chunk)
 
@@ -1254,54 +1256,94 @@ def estimate_tokens_for_chars(char_count: int) -> int:
     return max(1, char_count // 4)
 
 
-def _split_oversized_sentence(s: str, max_chars: int) -> list:
-    """تقسيم "جملة" واحدة (بين علامتين ترقيم، أو سطر كامل من غير أي
-    علامات ترقيم خالص) أكبر من max_chars لقطع أصغر، عند أقرب مسافة قبل
-    الحد قدر الإمكان - عشان مانقطعش وسط كلمة. لو مفيش أي مسافة مناسبة
-    خالص (نادر جدًا، كلمة واحدة ملزّقة طويلة)، بنعمل قص صارم عند الحد
-    كملاذ أخير بدل ما نسيب القطعة دي أكبر من الحد المسموح للـ API."""
+def _split_oversized_span(text: str, start: int, end: int, max_chars: int) -> list[tuple[str, int, int]]:
+    """تقسيم نطاق جملة واحد [start, end) داخل text إلى قطع أصغر بحد أقصى max_chars
+    مع الاحتفاظ بالإحداثيات الدقيقة (start, end) في النص الأصلي."""
     pieces = []
-    while len(s) > max_chars:
-        cut = s.rfind(" ", 0, max_chars)
-        if cut <= 0:
-            cut = max_chars
-        piece = s[:cut].strip()
-        if piece:
-            pieces.append(piece)
-        s = s[cut:].strip()
-    if s:
-        pieces.append(s)
+    cur = start
+    while cur < end:
+        while cur < end and text[cur].isspace():
+            cur += 1
+        if cur >= end:
+            break
+        if end - cur <= max_chars:
+            seg = text[cur:end].rstrip()
+            if seg:
+                pieces.append((seg, cur, cur + len(seg)))
+            break
+        cut = text.rfind(" ", cur, cur + max_chars)
+        if cut <= cur:
+            cut = cur + max_chars
+        seg = text[cur:cut].rstrip()
+        if seg:
+            pieces.append((seg, cur, cur + len(seg)))
+        cur = cut
     return pieces
 
 
-def chunk_text(text: str, max_chars: int = MAX_CHARS_PER_CHUNK):
-    """يقسم النص لمقاطع بحد أقصى max_chars، مع محاولة عدم قطع أي جملة نص
-    نصين. لو جملة واحدة (أو كل النص - لو مفيش أي علامات ترقيم خالص، زي
-    كلام منطوق سريع بلا فواصل) أطول من max_chars لوحدها، بتتقسم هي
-    نفسها لقطع أصغر (_split_oversized_sentence) بدل ما تعدّي بحجمها
-    الكامل لطلب واحد للـ API (وده كان بيترفض فعليًا عند بعض المزوّدين)."""
-    sentences = [s for s in _SENTENCE_END_RE.split(text) if s and s.strip()]
-    chunks, current, length = [], [], 0
-    for s in sentences:
+def chunk_text_with_offsets(text: str, max_chars: int = MAX_CHARS_PER_CHUNK) -> list[tuple[str, int, int]]:
+    """يقسم النص لمقاطع بحد أقصى max_chars، ويرجّع قائمة (chunk_text, start_char, end_char)
+    بحيث تعكس كل قطعة موضعها الفعلي الدقيق داخل text لحفظ checkpoints بلا انزياح."""
+    if not text or not text.strip():
+        return []
+
+    spans = []
+    pos = 0
+    for m in _SENTENCE_END_RE.finditer(text):
+        seg_end = m.start()
+        if text[pos:seg_end].strip():
+            # نحتفظ بالحدود الدقيقة بعد قص المسافات من الطرفين
+            raw = text[pos:seg_end]
+            ltrim = len(raw) - len(raw.lstrip())
+            trimmed = raw.strip()
+            spans.append((trimmed, pos + ltrim, pos + ltrim + len(trimmed)))
+        pos = m.end()
+    if pos < len(text) and text[pos:].strip():
+        raw = text[pos:]
+        ltrim = len(raw) - len(raw.lstrip())
+        trimmed = raw.strip()
+        spans.append((trimmed, pos + ltrim, pos + ltrim + len(trimmed)))
+
+    chunks: list[tuple[str, int, int]] = []
+    current_texts: list[str] = []
+    current_start: int | None = None
+    current_end: int = 0
+    length = 0
+
+    for s, s_start, s_end in spans:
         if len(s) > max_chars:
-            # الجملة نفسها أكبر من الحد - اقفل أي مقطع متجمّع لحد دلوقتي
-            # الأول (عشان الترتيب الزمني يفضل صحيح)، وبعدين ضيف القطع
-            # المقسومة منها كمقاطع مستقلة.
-            if current:
-                chunks.append(" ".join(current))
-                current, length = [], 0
-            chunks.extend(_split_oversized_sentence(s, max_chars))
+            if current_texts:
+                chunks.append((" ".join(current_texts), current_start, current_end))
+                current_texts, current_start, current_end, length = [], None, 0, 0
+            chunks.extend(_split_oversized_span(text, s_start, s_end, max_chars))
             continue
 
         s_len = len(s) + 1
-        if current and length + s_len > max_chars:
-            chunks.append(" ".join(current))
-            current, length = [], 0
-        current.append(s)
+        if current_texts and length + s_len > max_chars:
+            chunks.append((" ".join(current_texts), current_start, current_end))
+            current_texts, current_start, current_end, length = [], None, 0, 0
+
+        if current_start is None:
+            current_start = s_start
+        current_texts.append(s)
+        current_end = s_end
         length += s_len
-    if current:
-        chunks.append(" ".join(current))
-    return chunks or ([text] if text.strip() else [])
+
+    if current_texts:
+        chunks.append((" ".join(current_texts), current_start, current_end))
+
+    if not chunks and text.strip():
+        raw = text
+        ltrim = len(raw) - len(raw.lstrip())
+        trimmed = raw.strip()
+        return [(trimmed, ltrim, ltrim + len(trimmed))]
+    return chunks
+
+
+def chunk_text(text: str, max_chars: int = MAX_CHARS_PER_CHUNK) -> list[str]:
+    """يقسم النص لمقاطع بحد أقصى max_chars، مع محاولة عدم قطع أي جملة نص
+    نصين."""
+    return [c for c, _, _ in chunk_text_with_offsets(text, max_chars)]
 
 
 def _merge_batch(notes_batch: list, consolidation_prompt: str) -> str:
@@ -1424,7 +1466,9 @@ def summarize_new_part(
 
     base_summarized_chars = state["summarized_chars"]
     text_end = len(full_text) if end_chars is None else max(base_summarized_chars, min(end_chars, len(full_text)))
-    new_text = full_text[base_summarized_chars:text_end].strip()
+    raw_slice = full_text[base_summarized_chars:text_end]
+    leading_ws = len(raw_slice) - len(raw_slice.lstrip())
+    new_text = raw_slice.strip()
     if not new_text:
         _log("[i] مفيش نص جديد يتشرح.")
         _progress(0, 0, "")  # نصفّر شريط التقدّم عشان مايفضلش رقم قديم ظاهر
@@ -1442,7 +1486,7 @@ def summarize_new_part(
         and transcript_ranges.get(fn, [0, text_end])[1] <= text_end
     ]
 
-    chunks = chunk_text(new_text)
+    chunks = chunk_text_with_offsets(new_text)
     total = len(chunks)
     _log(f"[i] بيحوّل الجزء الجديد لنوتس ({total} مقطع/مقاطع)...")
 
@@ -1450,7 +1494,7 @@ def summarize_new_part(
     processed_chars = 0
     stopped_early = False
     context_carry = ""
-    for i, c in enumerate(chunks, 1):
+    for i, (c, _c_start, c_end) in enumerate(chunks, 1):
         if _cancelled():
             _log(f"[⏹] اتلغت العملية - اتشرح {i - 1}/{total} مقطع قبل الإلغاء.")
             stopped_early = True
@@ -1476,7 +1520,7 @@ def summarize_new_part(
         # غير ما يزوّد حجم البرومبت بشكل ملحوظ.
         context_carry = note[-220:].strip() if note else ""
 
-        processed_chars += len(c) + 1  # +1 تقريبي بسبب الفاصل اللي بيضيفه chunk_text بين الجمل
+        processed_chars = leading_ws + c_end
         _progress(i, total, "تحويل لنوتس")
 
         if i < total:
@@ -1514,6 +1558,8 @@ def summarize_new_part(
 
     with open(md_path, "a", encoding="utf-8") as f:
         f.write(section)
+        f.flush()
+        os.fsync(f.fileno())
 
     # نحتفظ بتاريخ (stack) للحالات قبل كل تحديث، مش قيمة واحدة بس - عشان
     # يمكن التراجع لأكتر من خطوة للخلف. كل عنصر خفيف جداً (رقم + أسماء
