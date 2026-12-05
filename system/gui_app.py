@@ -62,6 +62,7 @@ from state_manager import (
     load_state,
     save_state,
     safe_name,
+    is_reserved_lecture_name,
     compress_to_opus,
     ffmpeg_available,
     delete_lecture_data,
@@ -80,7 +81,7 @@ import evaluation
 import updater
 import pdf_export
 
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 
 SAMPLE_RATE = 16000
 CHUNK_MINUTES = 30
@@ -443,11 +444,12 @@ class StudyApp:
             self.root.geometry(f"980x{max(660, screen_h - 90)}")
         self.root.configure(bg=PALETTE["bg"])
 
-        self.audio_queue: "queue.Queue[np.ndarray]" = queue.Queue()
+        self.audio_queue: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=120)
         self.stop_flag = threading.Event()
         self.recording = False
         self.current_lecture = None
         self._lecture_filter = "all"  # "all" / "lecture" / "meeting" - فلتر القايمة المنسدلة
+        self._capture_thread = None
         self._write_thread = None
         self.chunk_vars = {}
 
@@ -460,7 +462,9 @@ class StudyApp:
 
         self.paused = False
         self._processing = False  # في تفريغ/تلخيص شغال دلوقتي (لتحذير الإغلاق)
+        self._processing_thread = None  # تتبع الثريد النشط لمنع بدء عملية تانية قبل استقرار الإلغاء
         self._cancel_processing_event = threading.Event()
+        self._user_registration_started = False
         process_lecture.set_cancel_event(self._cancel_processing_event)
 
         self._setup_style()
@@ -497,13 +501,21 @@ class StudyApp:
 
     # ---------------------------------------------------------- Startup checks
     def _startup_checks(self):
-        """فحوصات أول تشغيل: مفاتيح API، ffmpeg، جهاز صوت افتراضي - كل
-        واحدة بتوريك تنبيه واضح أول ما البرنامج يفتح بدل ما تكتشفها بعد
+        """فحوصات أول تشغيل: مفاتيح API، هوية المستخدم، ffmpeg، جهاز صوت افتراضي -
+        كل واحدة بتوريك تنبيه واضح أول ما البرنامج يفتح بدل ما تكتشفها بعد
         فشل عملية كاملة."""
         import first_run_setup
         if not first_run_setup.keys_configured():
             first_run_setup.show_dialog(self.root, PALETTE, on_done=self._on_first_run_setup_done)
             return  # النافذة دي إجبارية - باقي الفحوصات هتتنفذ بعدها لو كمّل
+
+        if not first_run_setup.identity_configured():
+            first_run_setup.prompt_for_user_identity(
+                self.root, PALETTE, on_done=self._on_identity_configured
+            )
+            return  # نافذة الاسم إجبارية للمستخدمين الجدد على التحديث ده - الفحوصات تكمل بعدها
+
+        self._trigger_user_registration(first_run_setup)
 
         if not ffmpeg_available():
             show_warning(
@@ -570,15 +582,16 @@ class StudyApp:
             "(It will download and install automatically - no action needed from you.)",
         )
         if agreed:
-            self._download_and_install_update(info["download_url"], new_version)
+            self._download_and_install_update(
+                info["download_url"], new_version, expected_sha256=info.get("sha256")
+            )
 
-    def _download_and_install_update(self, download_url: str, new_version: str):
+    def _download_and_install_update(
+        self, download_url: str, new_version: str, expected_sha256: str | None = None
+    ):
         """
         بتنزّل ملف التثبيت في الخلفية مع عرض تقدّم بسيط، وبعد ما يخلص
-        التنزيل بتقفل البرنامج الحالي وتشغّل التثبيت الصامت - البرنامج
-        هيفتح تاني لوحده بعد ما التثبيت يخلص (لو ملف الـ Setup متظبط
-        على كده في إعداداته - هنتأكد من النقطة دي وقت عمل ملف الـ Inno
-        Setup نفسه).
+        التنزيل والتحقق من سلامة الملف، بتقفل البرنامج الحالي وتشغّل التثبيت.
         """
         progress_win = tk.Toplevel(self.root)
         progress_win.title("Downloading Update...")
@@ -602,7 +615,10 @@ class StudyApp:
         def worker():
             try:
                 installer_path = updater.download_installer(
-                    download_url, on_progress=on_progress, version=new_version
+                    download_url,
+                    on_progress=on_progress,
+                    version=new_version,
+                    expected_sha256=expected_sha256,
                 )
             except Exception as e:
                 self.root.after(0, lambda: self._on_update_download_failed(progress_win, e))
@@ -657,9 +673,26 @@ class StudyApp:
             self._log("⚠ مفتاح Groq اللي دخلته مش صالح - اتجاهل. تقدر تضيفه لاحقًا في ملف .env يدويًا.")
         if nvidia_rejected:
             self._log("⚠ مفتاح NVIDIA اللي دخلته مش صالح - اتجاهل. تقدر تضيفه لاحقًا في ملف .env يدويًا.")
-        # نكمّل باقي فحوصات أول تشغيل (ffmpeg / جهاز الصوت) بعد ما نافذة
-        # المفاتيح تقفل
+        # نكمّل باقي فحوصات أول تشغيل (ffmpeg / جهاز الصوت / تسجيل المستخدم)
+        # بعد ما نافذة المفاتيح تقفل
         self.root.after(100, self._startup_checks)
+
+    def _on_identity_configured(self, user_name: str, user_id: str):
+        self._log(f"👋 أهلاً يا {user_name}!")
+        self.root.after(100, self._startup_checks)
+
+    def _trigger_user_registration(self, first_run_setup_mod=None):
+        """يرسل/يحدّث هوية المستخدم لجدول users في Supabase بصمت في الخلفية
+        مرة واحدة عند بدء الجلسة."""
+        if self._user_registration_started:
+            return
+        if first_run_setup_mod is None:
+            import first_run_setup as first_run_setup_mod
+        user_id = first_run_setup_mod.get_user_id()
+        user_name = first_run_setup_mod.get_user_name()
+        if user_id and user_name:
+            self._user_registration_started = True
+            evaluation.register_user_async(user_id, user_name, APP_VERSION)
 
     def _refresh_api_status_label(self):
         gemini_ok = bool(process_lecture.GEMINI_API_KEY.strip())
@@ -2342,6 +2375,15 @@ class StudyApp:
                 subject = chosen
 
             clean = safe_name(name)
+            if is_reserved_lecture_name(clean):
+                messagebox.showwarning(
+                    "اسم غير مسموح",
+                    f"الاسم \"{clean}\" محجوز لملفات النظام الداخلية.\nاختار اسم تاني.",
+                    parent=win,
+                )
+                name_entry.focus_set()
+                name_entry.selection_range(0, "end")
+                return
             if clean in list_existing_lectures():
                 open_existing = messagebox.askyesno(
                     "تنبيه",
@@ -2640,6 +2682,15 @@ class StudyApp:
             attendees_context = "\n".join(lines)
 
             clean = safe_name(name)
+            if is_reserved_lecture_name(clean):
+                messagebox.showwarning(
+                    "اسم غير مسموح",
+                    f"الاسم \"{clean}\" محجوز لملفات النظام الداخلية.\nاختار اسم تاني.",
+                    parent=win,
+                )
+                name_entry.focus_set()
+                name_entry.selection_range(0, "end")
+                return
             if clean in list_existing_lectures():
                 open_existing = messagebox.askyesno(
                     "تنبيه",
@@ -2723,11 +2774,12 @@ class StudyApp:
                 self.session_type_badge.config(
                     text="📚 محاضرة", foreground=PALETTE["success"],
                 )
-        chunks = list_lecture_chunks(lecture, state)
+        active_path = getattr(self, "_active_recording_path", None)
+        exclude = {active_path} if active_path is not None else None
+        chunks = list_lecture_chunks(lecture, state, exclude_paths=exclude)
         # الملف اللي بيتسجل فيه دلوقتي فعليًا (لسه مفتوح) مستبعد تمامًا من
         # القايمة - مش نعرضه كـ"تالف"، لأنه أصلاً لسه ملقفلش ومفيش داعي
         # يظهر خالص لحد ما يتقفل ويتم تسجيله بشكل نهائي.
-        active_path = getattr(self, "_active_recording_path", None)
         if active_path is not None:
             chunks = [c for c in chunks if c["path"] != active_path]
 
@@ -2775,7 +2827,7 @@ class StudyApp:
                         "جزء التسجيل ده اتقفل بشكل غير سليم وبيانات الصوت فيه ناقصة فعلاً وغير قابلة للاسترجاع.",
                     )
 
-        summary = pending_summary(lecture, state)
+        summary = pending_summary(lecture, state, exclude_paths=exclude)
         if summary["count"] > 0:
             self.pending_badge.config(
                 # النص كله إنجليزي بالكامل (مش خليط عربي/إنجليزي) عشان
@@ -2863,6 +2915,12 @@ class StudyApp:
         if not lecture:
             show_warning("تنبيه", "اختار أو أنشئ محاضرة/جلسة الأول.")
             return
+        if (
+            (self._capture_thread is not None and self._capture_thread.is_alive())
+            or (self._write_thread is not None and self._write_thread.is_alive())
+        ):
+            show_warning("تنبيه", "التسجيل اللي فات لسه بيقفل ويحفظ آخر جزء - استنى ثواني.")
+            return
 
         free_mb = check_disk_space_mb()
         if 0 <= free_mb < LOW_DISK_WARNING_MB:
@@ -2893,7 +2951,10 @@ class StudyApp:
         ):
             return
 
-        self.stop_flag.clear()
+        stop_flag = threading.Event()
+        audio_queue: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=120)
+        self.stop_flag = stop_flag
+        self.audio_queue = audio_queue
         self.recording = True
         self.paused = False
         self._update_title()
@@ -2908,27 +2969,42 @@ class StudyApp:
         self._last_long_reminder_minutes = 0
         self._tick_timer()
 
-        threading.Thread(target=self._capture_loop, daemon=True).start()
-        self._write_thread = threading.Thread(target=self._write_loop, args=(lecture,), daemon=True)
+        self._capture_thread = threading.Thread(
+            target=self._capture_loop, args=(stop_flag, audio_queue), daemon=True
+        )
+        self._capture_thread.start()
+        self._write_thread = threading.Thread(
+            target=self._write_loop, args=(lecture, stop_flag, audio_queue), daemon=True
+        )
         self._write_thread.start()
 
         self._log(f"بدأ التسجيل للمحاضرة/الجلسة: {lecture} (هيتقسم أوتوماتيك كل {CHUNK_MINUTES} min)")
 
-    def _stop_recording(self):
+    def _stop_recording(self, error_msg: str | None = None):
+        if not self.recording and self.stop_flag.is_set():
+            return
         self.stop_flag.set()
         self.recording = False
         self.paused = False
         self._pause_started_at = None
         self._update_title()
-        self.record_btn.config(text="▶️  ابدأ التسجيل", bg=PALETTE["danger"])
-        self.record_btn._normal_bg = PALETTE["danger"]
-        self.status_label.config(text="⏳ بيقفل ويضغط آخر جزء...", foreground=PALETTE["warning"])
-        self.lecture_combo.config(state="readonly")
-        self.rename_lecture_btn.config(fg=PALETTE["text"], cursor="hand2")
+        self.record_btn.config(text="⏳ جاري الإيقاف...", state="disabled", bg=PALETTE["neutral_bg"])
+        self.record_btn._normal_bg = PALETTE["neutral_bg"]
+        if error_msg:
+            self.status_label.config(text="⚠ توقف التسجيل بسبب خطأ في الحفظ", foreground=PALETTE["danger"])
+        else:
+            self.status_label.config(text="⏳ بيقفل ويضغط آخر جزء...", foreground=PALETTE["warning"])
+        self.lecture_combo.config(state="disabled")
+        self.rename_lecture_btn.config(fg=PALETTE["text_muted"], cursor="arrow")
         self.pause_btn.pack_forget()
-        self._log("جاري إيقاف التسجيل...")
+        if not error_msg:
+            self._log("جاري إيقاف التسجيل...")
         self._stop_timer()
-        threading.Thread(target=self._wait_and_finish, daemon=True).start()
+        threading.Thread(
+            target=self._wait_and_finish,
+            args=(self._capture_thread, self._write_thread, error_msg),
+            daemon=True,
+        ).start()
 
     def _toggle_pause(self):
         if not self.recording:
@@ -2952,13 +3028,29 @@ class StudyApp:
             self.status_label.config(text="🔴 بيسجّل الآن...", foreground=PALETTE["danger"])
             self._log("▶️ استكمل التسجيل بعد الاستراحة.")
 
-    def _wait_and_finish(self):
-        if self._write_thread is not None:
-            self._write_thread.join()
-        self.root.after(0, self.status_label.config, {"text": "✅ جاهز", "foreground": PALETTE["text_muted"]})
-        self.root.after(0, self._log, "✅ التسجيل اتوقف وكل الأجزاء اتضغطت.")
-        self.root.after(0, self._refresh_chunks)
-        self.root.after(0, _beep)
+    def _wait_and_finish(self, capture_thread=None, write_thread=None, error_msg: str | None = None):
+        if capture_thread is not None and capture_thread.is_alive():
+            capture_thread.join(timeout=5.0)
+        if write_thread is not None and write_thread.is_alive():
+            write_thread.join()
+
+        def _restore_ui():
+            self.record_btn.config(
+                text="▶️  ابدأ التسجيل", state="normal", bg=PALETTE["danger"]
+            )
+            self.record_btn._normal_bg = PALETTE["danger"]
+            self.lecture_combo.config(state="readonly")
+            self.rename_lecture_btn.config(fg=PALETTE["text"], cursor="hand2")
+            if error_msg:
+                self.status_label.config(text="⚠ توقف التسجيل بسبب خطأ", foreground=PALETTE["danger"])
+                show_error("توقف التسجيل", f"حصلت مشكلة أثناء حفظ التسجيل واتوقف لحماية بياناتك:\n{error_msg}")
+            else:
+                self.status_label.config(text="✅ جاهز", foreground=PALETTE["text_muted"])
+                self._log("✅ التسجيل اتوقف وكل الأجزاء اتضغطت.")
+            self._refresh_chunks()
+            _beep()
+
+        self.root.after(0, _restore_ui)
 
     # ---------------------------------------------------------- Live timer
     def _tick_timer(self):
@@ -3000,7 +3092,7 @@ class StudyApp:
         self._recording_start_time = None
         self.timer_label.config(text="")
 
-    def _capture_loop(self):
+    def _capture_loop(self, stop_flag=None, audio_queue=None):
         """
         بيلقط صوت النظام باستمرار، وكل ثانية (كل ما بيسجل numframes=SAMPLE_RATE
         وده بياخد ~ثانية) بيتأكد إن جهاز الإخراج الافتراضي لسه هو نفسه اللي
@@ -3008,6 +3100,11 @@ class StudyApp:
         بيقفل الـ recorder القديم بأمان ويفتح واحد جديد على الجهاز الجديد،
         من غير ما يوقف التسجيل كله أو يسيب فجوة صامتة تفضل من غير ما حد يلاحظ.
         """
+        if stop_flag is None:
+            stop_flag = self.stop_flag
+        if audio_queue is None:
+            audio_queue = self.audio_queue
+
         current_device_name = None
         mic = None
         recorder_ctx = None
@@ -3025,7 +3122,7 @@ class StudyApp:
             recorder_ctx, mic = _open_recorder_for_current_device()
             self._log_threadsafe(f"{_device_type_emoji(current_device_name)} بيسجل من: {current_device_name}")
 
-            while not self.stop_flag.is_set():
+            while not stop_flag.is_set():
                 # چيك خفيف كل دورة (~ثانية) - هل جهاز الإخراج الافتراضي اتغيّر؟
                 try:
                     live_device_name = sc.default_speaker().name
@@ -3051,13 +3148,20 @@ class StudyApp:
 
                 try:
                     data = mic.record(numframes=SAMPLE_RATE)
+                    if stop_flag.is_set():
+                        break
                     # وقت الإيقاف المؤقت، بنكمل نلقط من الجهاز (عشان نفضل
                     # نراقب تغيير الجهاز الافتراضي) بس مش بنحط في الكيو
                     # اللي بيتكتب فعلياً في الملف - يعني مفيش صوت استراحة
                     # بيتسجل، ومفيش فجوة صامتة تتكتب بدالها.
                     if not self.paused:
-                        self.audio_queue.put(data.flatten().astype(np.float32))
+                        try:
+                            audio_queue.put(data.flatten().astype(np.float32), timeout=1.0)
+                        except queue.Full:
+                            pass
                 except Exception as e:
+                    if stop_flag.is_set():
+                        break
                     # الجهاز الحالي فشل فجأة (اتقفل/اتفصل) - حاول تعيد الاتصال
                     # بالـ default الحالي بدل ما التسجيل يقف بصمت
                     self._log_threadsafe(f"⚠ انقطاع مؤقت في التقاط الصوت ({e}) - بيحاول يعيد الاتصال")
@@ -3066,6 +3170,8 @@ class StudyApp:
                     except Exception:
                         pass
                     time.sleep(0.5)
+                    if stop_flag.is_set():
+                        break
                     try:
                         recorder_ctx, mic = _open_recorder_for_current_device()
                         self._log_threadsafe(f"{_device_type_emoji(current_device_name)} رجع يسجل من: {current_device_name}")
@@ -3074,6 +3180,9 @@ class StudyApp:
                         time.sleep(1)
         except Exception as e:
             self._log_threadsafe(f"⚠ خطأ في التقاط الصوت: {e}")
+            stop_flag.set()
+            if self.recording:
+                self.root.after(0, self._stop_recording, f"خطأ في جهاز الالتقاط: {e}")
         finally:
             if recorder_ctx is not None:
                 try:
@@ -3089,7 +3198,12 @@ class StudyApp:
             self._log_threadsafe(f"ffmpeg مش متثبت، {flac_path.name} هيفضل FLAC. ثبّته بـ: winget install ffmpeg")
         self.root.after(0, self._refresh_chunks)
 
-    def _write_loop(self, lecture: str):
+    def _write_loop(self, lecture: str, stop_flag=None, audio_queue=None):
+        if stop_flag is None:
+            stop_flag = self.stop_flag
+        if audio_queue is None:
+            audio_queue = self.audio_queue
+
         chunk_frames_limit = SAMPLE_RATE * 60 * CHUNK_MINUTES
 
         # رقم الجزء (Part N) بيتحسب من أعلى رقم موجود بالفعل لنفس المحاضرة
@@ -3111,11 +3225,13 @@ class StudyApp:
         frames_written = 0
         self._log_threadsafe(f"التسجيل هيتحفظ في: {current_path.name}")
 
-        f = sf.SoundFile(str(current_path), mode="w", samplerate=SAMPLE_RATE, channels=1, format="FLAC")
+        f = None
+        write_error = None
         try:
-            while not self.stop_flag.is_set() or not self.audio_queue.empty():
+            f = sf.SoundFile(str(current_path), mode="w", samplerate=SAMPLE_RATE, channels=1, format="FLAC")
+            while not stop_flag.is_set() or not audio_queue.empty():
                 try:
-                    chunk = self.audio_queue.get(timeout=1)
+                    chunk = audio_queue.get(timeout=1)
                 except queue.Empty:
                     continue
 
@@ -3126,8 +3242,9 @@ class StudyApp:
                 except Exception:
                     pass
 
-                if frames_written >= chunk_frames_limit and not self.stop_flag.is_set():
+                if frames_written >= chunk_frames_limit and not stop_flag.is_set():
                     f.close()
+                    f = None
                     threading.Thread(target=self._compress_chunk_background, args=(current_path,), daemon=True).start()
                     current_path = new_path()
                     self._active_recording_path = current_path
@@ -3136,17 +3253,23 @@ class StudyApp:
                     f = sf.SoundFile(str(current_path), mode="w", samplerate=SAMPLE_RATE, channels=1, format="FLAC")
 
         except Exception as e:
+            write_error = str(e)
             self._log_threadsafe(f"⚠ مشكلة في حفظ التسجيل: {e}")
+            stop_flag.set()
+            if self.recording:
+                self.root.after(0, self._stop_recording, write_error)
         finally:
             # لازم نتأكد من قفل الملف دايماً حتى لو حصل استثناء نص الكتابة
             # (زي امتلاء الديسك) - وإلا الملف بيفضل مقفول من نظام التشغيل
             # ومينفعش يتضغط أو يتفرّغ بعد كده من غير إعادة تشغيل البرنامج.
-            try:
-                f.close()
-            except Exception:
-                pass
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
             self._active_recording_path = None
-            self._compress_chunk_background(current_path)
+            if current_path.exists() and current_path.stat().st_size > 0:
+                self._compress_chunk_background(current_path)
 
     # ---------------------------------------------------------- Process
     def _start_processing(self, explain: bool, mode: str = "lecture"):
@@ -3163,8 +3286,8 @@ class StudyApp:
         if self.recording:
             show_warning("تنبيه", "وقّف التسجيل الأول قبل ما تبدأ التفريغ.")
             return
-        if self._processing:
-            show_warning("تنبيه", "فيه عملية تفريغ/تلخيص شغالة بالفعل - استنى تخلص الأول.")
+        if self._processing or (self._processing_thread is not None and self._processing_thread.is_alive()):
+            show_warning("تنبيه", "فيه عملية تفريغ/تلخيص شغالة أو جاري إلغاؤها بالفعل - استنى تخلص الأول.")
             return
 
         selected = self._get_selected_paths()
@@ -3184,8 +3307,8 @@ class StudyApp:
             names = "\n".join(f"  • {p.name}" for p in corrupted)
             if not ask_yesno(
                 "⚠ ملفات تالفة في التحديد",
-                f"{len(corrupted)} ملف من المحدد مدته غير منطقية (على الأغلب "
-                f"اتقفل بشكل غير سليم - جرب تصلحه بـ ffmpeg خارج البرنامج):\n\n"
+                f"{len(corrupted)} ملف من المحدد مدته غير منطقية "
+                f"(اتقفل بشكل غير سليم وبيانات الصوت فيه ناقصة وغير قابلة للاسترجاع):\n\n"
                 f"{names}\n\n"
                 f"هيتم تجاهل الملفات دي والاستمرار بالباقي بس ({len(clean)} ملف). تكمل؟",
             ):
@@ -3217,7 +3340,10 @@ class StudyApp:
             return
 
         self._log(f"بدأ {action_desc} لـ {len(clean)} جزء/أجزاء (إجمالي {total_minutes:.1f} min)...")
-        threading.Thread(target=self._process_worker, args=(lecture, clean, explain, mode), daemon=True).start()
+        self._processing_thread = threading.Thread(
+            target=self._process_worker, args=(lecture, clean, explain, mode), daemon=True
+        )
+        self._processing_thread.start()
 
     def _begin_processing(self):
         self._processing = True
@@ -3329,8 +3455,8 @@ class StudyApp:
         if not lecture:
             show_warning("تنبيه", "اختار محاضرة/جلسة الأول.")
             return
-        if self._processing:
-            show_warning("تنبيه", "فيه عملية تفريغ/تلخيص شغالة بالفعل - استنى تخلص الأول.")
+        if self._processing or (self._processing_thread is not None and self._processing_thread.is_alive()):
+            show_warning("تنبيه", "فيه عملية تفريغ/تلخيص شغالة أو جاري إلغاؤها بالفعل - استنى تخلص الأول.")
             return
 
         transcript_path = TRANSCRIPT_FOLDER / f"{lecture}.txt"
@@ -3344,9 +3470,10 @@ class StudyApp:
         selected_paths = self._get_selected_paths()
 
         self._log("بدأ تحويل النص المفرّغ الموجود لنوتس (من غير تفريغ صوت إضافي)...")
-        threading.Thread(
+        self._processing_thread = threading.Thread(
             target=self._notes_only_worker, args=(lecture, transcript_path, mode, selected_paths), daemon=True
-        ).start()
+        )
+        self._processing_thread.start()
 
     def _notes_only_worker(self, lecture: str, transcript_path, mode: str = "lecture", selected_paths: list = None):
         self._begin_processing()
@@ -4238,8 +4365,9 @@ td, th {{ border: 1px solid #ccc; padding: 6px 10px; text-align: right; }}
         قبل إغلاق النافذة، بدل قفل فوري ممكن يقطع الكتابة نص الطريق.
         فيه حد أقصى للانتظار (30 ثانية) كـ fallback احتياطي بس، عشان
         البرنامج ميفضلش عالق لو حصل عطل غريب في الثريد نفسه."""
-        thread_done = self._write_thread is None or not self._write_thread.is_alive()
-        if thread_done or waited_ms >= 30000:
+        capture_done = self._capture_thread is None or not self._capture_thread.is_alive()
+        write_done = self._write_thread is None or not self._write_thread.is_alive()
+        if (capture_done and write_done) or waited_ms >= 30000:
             self.root.destroy()
             return
         self.root.after(200, self._wait_write_thread_then_close, waited_ms + 200)
