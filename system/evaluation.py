@@ -27,10 +27,12 @@ import queue
 import re
 import socket
 import threading
+import time
 import tkinter as tk
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from tkinter import messagebox, ttk
 
 from state_manager import STATE_FOLDER
@@ -42,6 +44,7 @@ from state_manager import STATE_FOLDER
 SUPABASE_URL = "https://ujewlcdxibasqnzjlcfi.supabase.co"
 SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVqZXdsY2R4aWJhc3FuempsY2ZpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTAxOTk0NTUsImV4cCI6MjEwNTc3NTQ1NX0.0viXXhZz0z7aNzez8ViqWcFUFoeZW5lFp4KEctCW_og"
 FEEDBACK_TABLE = "feedback"
+USERS_TABLE = "users"
 
 # Set to True while testing: the "saved for later" message then also shows the
 # technical reason the send failed (e.g. HTTP 401 = wrong key). Keep False in
@@ -49,6 +52,9 @@ FEEDBACK_TABLE = "feedback"
 DEBUG_SHOW_ERRORS = False
 
 REQUEST_TIMEOUT = 8  # seconds - the UI never waits longer than this
+USER_REGISTER_TIMEOUT = 45  # seconds - allows paused free-tier Supabase to wake up
+USER_REGISTER_RETRIES = 3
+USER_REGISTER_RETRY_DELAY = 60  # seconds between retries
 MAX_PENDING = 20     # max unsent feedbacks kept on disk
 
 # Must match the CHECK constraints in feedback_setup.sql
@@ -106,6 +112,51 @@ def _post(record: dict) -> str:
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError) as e:
         last_error = f"{type(e).__name__}: {e}"
         return "retry"
+
+
+def _upsert_user_once(user_id: str, user_name: str, app_version: str) -> bool:
+    """يرسل طلب UPSERT واحد لجدول users في Supabase بمهلة 45 ثانية."""
+    if not is_configured() or not user_id or not user_name:
+        return False
+    url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/{USERS_TABLE}"
+    payload = {
+        "user_id": user_id.strip()[:100],
+        "user_name": user_name.strip()[:100],
+        "app_version": (app_version or "").strip()[:LIMITS["app_version"]],
+        "last_seen_at": datetime.now(timezone.utc).isoformat(),
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        method="POST",
+        headers={
+            "apikey": SUPABASE_ANON_KEY,
+            "Authorization": f"Bearer {SUPABASE_ANON_KEY}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Prefer": "resolution=merge-duplicates,return=minimal",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=USER_REGISTER_TIMEOUT) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def register_user_async(user_id: str, user_name: str, app_version: str = "") -> None:
+    """يسجّل/يحدّث بيانات المستخدم في Supabase بصمت في ثريد جانبي:
+    يجرب 3 مرات بمهلة 45 ثانية للطلب وانتظار 60 ثانية بين كل محاولة وأخرى."""
+    if not is_configured() or not user_id or not user_name:
+        return
+
+    def _worker():
+        for attempt in range(USER_REGISTER_RETRIES):
+            if _upsert_user_once(user_id, user_name, app_version):
+                return
+            if attempt < USER_REGISTER_RETRIES - 1:
+                time.sleep(USER_REGISTER_RETRY_DELAY)
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 _lock = threading.Lock()
