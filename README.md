@@ -407,7 +407,17 @@ venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 4. Configure API Keys
+### 4. Install FFmpeg (Recommended)
+
+FFmpeg enables automatic background Opus compression (reducing audio file sizes significantly). Windows 10/11 users can install it with one command:
+
+```powershell
+winget install -e --id Gyan.FFmpeg
+```
+
+> **Note:** Pre-built releases (`StudyNotes_Setup.exe`) already bundle `ffmpeg.exe`, so end users using the installer do not need to run this step.
+
+### 5. Configure API Keys
 
 Copy the sample environment file:
 
