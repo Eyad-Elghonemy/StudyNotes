@@ -6,7 +6,7 @@
 
 **A lightweight Windows desktop app that records system audio (online lectures, meetings, Zoom, Teams), transcribes speech with Whisper & Gemini, and generates structured, lecturer-style Markdown notes with rendered math equations — all with zero manual effort.**
 
-[![Version](https://img.shields.io/badge/version-1.8.3-blue)](../../releases/latest)
+[![Version](https://img.shields.io/badge/version-1.8.4-blue)](../../releases/latest)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Tkinter](https://img.shields.io/badge/GUI-Tkinter-4c4ddc?logo=python&logoColor=white)](https://docs.python.org/3/library/tkinter.html)
 [![Gemini](https://img.shields.io/badge/AI-Gemini-8E75B2?logo=googlegemini&logoColor=white)](https://ai.google.dev/)
@@ -177,6 +177,24 @@ StudyNotes coordinates background tasks through dedicated daemon threads to prev
 
 Newest first. Releases with pre-built binaries are available on the [Releases](../../releases) page.
 
+### v1.8.4 — 2026-12-01
+
+#### New
+- **User Identity Onboarding:** Added a `Your Name` field to the First-Run Setup wizard (`first_run_setup.py`) and a lightweight quick-setup prompt (`_UserIdentityDialog`) for existing users upgrading from older versions, storing `USER_NAME` and an auto-generated unique `USER_ID` (UUID) in `.env`.
+- **Silent Active-User Registration:** Added non-blocking background registration (`evaluation.register_user_async`) to upsert `user_id`, `user_name`, `app_version`, and `last_seen_at` to Supabase with a 45-second request timeout and up to 3 silent retries (60 seconds apart) to accommodate sleeping free-tier instances.
+
+#### Security & Reliability Hardening
+- **Cryptographic SHA-256 Update Verification:** Hardened `updater.py` with mandatory SHA-256 integrity checks against `version.json`. If a downloaded installer binary does not match its expected checksum, the file is instantly deleted and aborted before execution, guarding against corrupted or manipulated updates.
+- **Session-Isolated Recording Lifecycle & Error Safeguards:** Refactored recording start/stop concurrency in `gui_app.py` to allocate an isolated `stop_flag` and bounded `audio_queue(maxsize=120)` per recording session, explicitly track and join both `_capture_thread` and `_write_thread` before re-enabling recording controls, and immediately abort capture with a user-facing error if disk writes fail.
+- **Reserved System Name Protection:** Added `is_reserved_lecture_name()` in `state_manager.py` and enforced validation across lecture/meeting creation, renaming, and state access (`pending_feedback`, `remote_config_cache` — case-insensitive), preventing internal queues or caches from being overwritten.
+- **Guaranteed Transcript & Notes Disk Persistence:** Added `flush()` and `os.fsync()` to `transcribe_files()` and `summarize_new_part()` before updating session state or deleting original audio chunks, preventing data loss on abrupt shutdowns.
+- **Exact Text Offset Checkpointing:** Replaced approximate character counting in `summarize_new_part()` with `chunk_text_with_offsets()`, tracking exact `[start, end)` indices inside the source transcript so interrupted summaries resume with zero duplication or skipped text.
+- **Isolated MouseWheel Event Binding:** Refactored `<MouseWheel>` canvas event handlers in `first_run_setup.py` using localized `<Enter>` / `<Leave>` bindings and `<Destroy>` listeners, eliminating global `bind_all` leaks that could trigger exceptions across destroyed canvas windows.
+- **Crash-Resilient State Backup & Automatic Recovery:** Upgraded `state_manager.py` to maintain a `.json.bak` shadow backup on every atomic save. When loading a corrupted or interrupted state file, the engine now automatically archives the broken file into `_corrupted_state_backup/` and transparently recovers from `.bak`, preventing irreversible loss of session history.
+- **Thread-Isolated Cancellation & Sequential Safety:** Fixed processing concurrency in `gui_app.py` by actively tracking the processing thread (`self._processing_thread`). Prevents starting new transcription or summarization tasks while a previous cancelled background worker is finalizing its exit, avoiding thread collisions and stale state writes.
+
+---
+
 ### v1.8.3 — 2026-11-23
 
 #### New
@@ -320,25 +338,30 @@ Newest first. Releases with pre-built binaries are available on the [Releases](.
 
 ```text
 .
-├── gui_app.py             # Main Tkinter GUI application & event controller
-├── process_lecture.py     # AI pipeline (STT, summarization, chunking, circuit breaker)
-├── remote_config.py       # Dynamic remote model config, local cache & fallback chains
-├── prompts.py             # Academic subject prompts, meeting profiles & consolidation prompts
-├── state_manager.py       # File hierarchy, lecture locks & state tracker (.state/*.json)
-├── math_render.py         # Matplotlib headless LaTeX ($...$) to Base64 PNG renderer
-├── pdf_export.py          # Headless Edge/Chrome PDF printer (RTL Arabic + CSS)
-├── record_session.py      # WASAPI loopback audio recorder (also launchable as CLI)
-├── first_run_setup.py     # Onboarding setup wizard & API key validation dialogs
-├── updater.py             # Auto-update checker & installer launcher
-├── evaluation.py          # In-app user feedback dialog & Supabase offline queue
-├── manage_config.py       # API key & directory settings helpers
-├── manage_config_gui.py   # Settings dialog (GUI wrapper for manage_config)
-├── model_config.json      # Master remote model priority & tuning configuration
-├── version.json           # Current version & download URL (read by auto-updater)
-├── studynotes.spec        # PyInstaller build spec
-├── studynotes.iss         # Inno Setup installer script
-├── requirements.txt       # Python dependency specifications
-└── .env.example           # Template for API keys and directory configuration
+├── assets/
+│   └── logos/                 # App logos, diagrams & UI icons
+├── system/
+│   ├── gui_app.py             # Main Tkinter GUI application & event controller
+│   ├── process_lecture.py     # AI pipeline (STT, summarization, chunking, circuit breaker)
+│   ├── remote_config.py       # Dynamic remote model config, local cache & fallback chains
+│   ├── prompts.py             # Academic subject prompts, meeting profiles & consolidation prompts
+│   ├── state_manager.py       # File hierarchy, lecture locks & state tracker (.state/*.json)
+│   ├── math_render.py         # Matplotlib headless LaTeX ($...$) to Base64 PNG renderer
+│   ├── pdf_export.py          # Headless Edge/Chrome PDF printer (RTL Arabic + CSS)
+│   ├── record_session.py      # WASAPI loopback audio recorder (also launchable as CLI)
+│   ├── first_run_setup.py     # Onboarding setup wizard & API key validation dialogs
+│   ├── updater.py             # Auto-update checker & installer launcher
+│   ├── evaluation.py          # In-app user feedback dialog & Supabase offline queue
+│   ├── manage_config.py       # API key & directory settings helpers
+│   └── manage_config_gui.py   # Settings dialog (GUI wrapper for manage_config)
+├── .env.example               # Template for API keys and directory configuration
+├── .gitignore                 # Excludes local state, audio, notes & secrets
+├── LICENSE                    # Project license
+├── README.md                  # Documentation & changelog
+├── logo.ico                   # Windows application icon
+├── model_config.json          # Master remote model priority & tuning configuration
+├── requirements.txt           # Python dependency specifications
+└── version.json               # Current version, SHA-256 & download URL (read by auto-updater)
 ```
 
 > **Runtime Directories:** When running, StudyNotes automatically manages data inside `%LOCALAPPDATA%\StudyNotes\` (or next to the script in portable mode):
@@ -353,7 +376,7 @@ Newest first. Releases with pre-built binaries are available on the [Releases](.
 
 - **Operating System:** Windows 10 or Windows 11 (64-bit recommended).
 - **Python:** Version 3.11 or higher.
-- **FFmpeg:** Optional but highly recommended. Enables background Opus compression. If omitted, recordings remain as uncompressed FLAC.
+- **FFmpeg:** Optional but highly recommended. Enables background Opus compression and self-healing audio repair. If omitted, recordings remain as uncompressed FLAC.
 - **Web Browser:** Microsoft Edge (pre-installed on Windows 10/11) or Google Chrome (required only for PDF export).
 - **API Keys (At least one required):**
   - [Google Gemini API Key](https://ai.google.dev/) (`GEMINI_API_KEY`)
@@ -401,6 +424,10 @@ NVIDIA_API_KEY=your_nvidia_api_key_here
 
 # Optional: custom base storage directory (defaults to %LOCALAPPDATA%\StudyNotes)
 STUDYNOTES_DIR=
+
+# Auto-populated on first launch
+USER_NAME=
+USER_ID=
 ```
 
 > **Tip:** You can leave `.env` empty and launch the app directly. The built-in **First-Run Wizard** will automatically prompt for keys, test their validity with low-overhead ping requests, and save them securely.
@@ -412,39 +439,20 @@ STUDYNOTES_DIR=
 ### Graphical Interface (Recommended)
 
 ```bash
-python gui_app.py
+python system/gui_app.py
 ```
 
 ### Standalone CLI Audio Recorder
 
 ```bash
-python record_session.py
+python system/record_session.py
 ```
 
 ### Headless Batch Processing for a Specific Lecture
 
 ```bash
-python process_lecture.py "Lecture_Name"
+python system/process_lecture.py "Lecture_Name"
 ```
-
----
-
-## Packaging a Windows Installer
-
-Building a distributable `StudyNotes_Setup.exe` installer is a two-step process:
-
-### Step 1: Compile Executable with PyInstaller
-
-```bash
-pyinstaller studynotes.spec
-```
-This generates the packaged application folder inside `dist/StudyNotes/`.
-
-### Step 2: Compile Installer with Inno Setup
-
-1. Open `studynotes.iss` in **Inno Setup Compiler**.
-2. Click **Build > Compile** (or press `Ctrl+F9`).
-3. The standalone setup executable will be generated at `installer_output/StudyNotes_Setup.exe`.
 
 ---
 
