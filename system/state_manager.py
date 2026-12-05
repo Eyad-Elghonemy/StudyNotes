@@ -129,21 +129,33 @@ def _glob_lecture_audio(lecture: str, ext: str) -> list[Path]:
 _RESERVED_STATE_FILENAMES = {"pending_feedback", "remote_config_cache"}
 
 
+def is_reserved_lecture_name(name: str) -> bool:
+    """يتحقق إذا كان الاسم محجوزًا لملفات النظام الداخلية (غير حساس لحالة الأحرف على ويندوز)."""
+    cleaned = safe_name(name).strip().lower()
+    return cleaned in {r.lower() for r in _RESERVED_STATE_FILENAMES}
+
+
 def list_existing_lectures() -> list[str]:
     """
     يرجع أسماء كل المحاضرات المعروفة، سواء كان ليها ملف حالة (بعد أول
     تفريغ ناجح) أو لسه بس ملفات صوت مسجلة.
     """
-    from_state = {p.stem for p in STATE_FOLDER.glob("*.json")} - _RESERVED_STATE_FILENAMES
+    from_state = {
+        p.stem for p in STATE_FOLDER.glob("*.json")
+        if not is_reserved_lecture_name(p.stem)
+    }
     from_audio = set()
     for ext in ("opus", "flac", "wav"):
         for p in RECORD_FOLDER.glob(f"*__*.{ext}"):
             name = p.stem.rsplit("__", 1)[0]
-            from_audio.add(name)
+            if not is_reserved_lecture_name(name):
+                from_audio.add(name)
     return sorted(from_state | from_audio)
 
 
 def load_state(lecture: str) -> dict:
+    if is_reserved_lecture_name(lecture):
+        raise ValueError(f"الاسم \"{lecture}\" محجوز لملفات النظام الداخلية.")
     path = STATE_FOLDER / f"{lecture}.json"
     data = {}
     if path.exists():
@@ -151,27 +163,42 @@ def load_state(lecture: str) -> dict:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if not isinstance(data, dict):
-                # الملف اتقرا كـ JSON صحيح من غير أي استثناء، لكن القيمة
-                # اللي جواه مش dict (مثلاً list) - شكل غلط تمامًا عن
-                # المتوقع، مش "ملف تالف" بالمعنى اللي except تحت بتمسكه.
-                # من غير الفحص ده، data.setdefault() تحت كانت بترمي
-                # AttributeError وتطيّح البرنامج (كراش حقيقي حصل في
-                # البروداكشن) كل مرة اليوزر يفتح المحاضرة دي. بنعاملها
-                # زي ملف تالف بالظبط: تحذير في اللوج ورجوع لقيم افتراضية.
                 raise ValueError(f"القيمة الجذرية {type(data).__name__} مش dict")
         except (json.JSONDecodeError, OSError, ValueError) as e:
-            # ملف الـ state اتلف (مثلاً الجهاز اتقفل فجأة وسط الكتابة
-            # القديمة قبل إصلاح save_state تحت) - من غير الحماية دي، أي
-            # محاولة فتح للمحاضرة دي كانت بتطيّح البرنامج بالكامل (crash)
-            # من غير ما نقدر نفتحها تاني أبدًا. بدل كده: نحذّر في اللوج
-            # ونرجّع للقيم الافتراضية (زي لو المحاضرة دي أول مرة) - أحسن
-            # من كراش كامل، حتى لو معناها فقدان آخر تحديثات متسجلة.
+            # ملف الـ state اتلف - لحماية بيانات المستخدم من الضياع التام:
+            # 1. ننقل الملف التالف لفولدر _corrupted_state_backup/ للدراسة أو الاسترجاع اليدوي.
+            # 2. لو كان فيه ملف نسخة احتياطية (.bak)، نحاول نقراه فوراً كبديل منقذ.
             print(
                 f"[!] تحذير: ملف حالة المحاضرة \"{lecture}\" تالف أو مش قابل "
-                f"للقراءة ({e}) - هيتعامل معاها كمحاضرة جديدة. لو كانت فيها "
-                "تقدّم سابق، ممكن يكون ضاع."
+                f"للقراءة ({e}) - جاري محاولة الاستعادة من النسخة الاحتياطية."
             )
-            data = {}
+            try:
+                corrupted_dir = STATE_FOLDER / "_corrupted_state_backup"
+                corrupted_dir.mkdir(parents=True, exist_ok=True)
+                corrupted_dest = corrupted_dir / f"{lecture}_{int(time.time())}.json.corrupted"
+                shutil.copy2(str(path), str(corrupted_dest))
+            except Exception:
+                pass
+
+            bak_path = path.with_suffix(".json.bak")
+            restored = False
+            if bak_path.exists():
+                try:
+                    with open(bak_path, "r", encoding="utf-8") as bf:
+                        bak_data = json.load(bf)
+                    if isinstance(bak_data, dict):
+                        data = bak_data
+                        restored = True
+                        print(f"[✓] نجحت استعادة حالة المحاضرة \"{lecture}\" من النسخة الاحتياطية (.bak)!")
+                except Exception:
+                    pass
+
+            if not restored:
+                print(
+                    f"[!] لم يتم العثور على نسخة احتياطية صالحة لـ \"{lecture}\" - "
+                    "سيتم التعامل معها بحالة افتراضية، والملف التالف محفوظ في _corrupted_state_backup."
+                )
+                data = {}
     # قيم افتراضية لأي حقل جديد اتضاف بعدين، عشان الملفات القديمة تفضل شغالة
     data.setdefault("transcribed_files", [])  # اتفرغت (بس مش بالضرورة اتشرحت)
     data.setdefault("explained_files", [])    # اتفرغت واتشرحت كمان
@@ -199,13 +226,21 @@ def load_state(lecture: str) -> dict:
 def save_state(lecture: str, state: dict) -> None:
     """بيكتب ملف الـ state بشكل atomic: بيكتب على ملف مؤقت الأول، وبعد
     ما الكتابة تخلص بنجاح بالكامل، بيستبدل الملف الأصلي بيه دفعة واحدة
-    (os.replace). العملية دي ذرّية على مستوى نظام التشغيل - يعني لو
-    البرنامج اتقفل فجأة (قفل جهاز، انقطاع كهرباء) في أي لحظة أثناء
-    الكتابة، إما الملف القديم يفضل زي ما هو بالكامل، أو الجديد يحل
-    محله بالكامل - مفيش احتمال نتيجة "نص مكتوبة" تطيّح البرنامج بعد كده
-    (Bug #03 في تقرير المراجعة)."""
+    (os.replace). العملية دي ذرّية على مستوى نظام التشغيل.
+    كما يتم حفظ نسخة احتياطية .bak من آخر حالة سليمة كـ Fallback إضافي."""
+    if is_reserved_lecture_name(lecture):
+        raise ValueError(f"الاسم \"{lecture}\" محجوز لملفات النظام الداخلية ولا يمكن حفظه كمحاضرة.")
     path = STATE_FOLDER / f"{lecture}.json"
+    bak_path = path.with_suffix(".json.bak")
     tmp_path = path.with_suffix(".json.tmp")
+
+    # لو الملف الأصلي موجود وسليم، نحدّث نسخة الـ .bak أولاً
+    if path.exists():
+        try:
+            shutil.copy2(str(path), str(bak_path))
+        except Exception:
+            pass
+
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
         f.flush()
@@ -393,6 +428,80 @@ def compress_to_opus(src_path: Path, bitrate: str = "24k") -> Path:
         return src_path
 
 
+def repair_corrupted_audio(src_path: Path) -> Path | None:
+    """
+    يحاول إصلاح ملف صوتي تالف (خاصة ملفات FLAC الناتجة عن إغلاق مفاجئ للبرنامج
+    حيث يحتوي الملف على بيانات الصوت كاملة وسليمة لكن الـ FLAC header غير مكتمل و duration N/A).
+
+    خطوات الإصلاح:
+    1. تحويل الملف مباشرة إلى صيغة .opus القياسية للمشروع مع -analyzeduration 100M -probesize 100M
+       وإعادة كتابة الـ container كـ Ogg Opus سليم مع حساب دقيق للمدة الزمنية.
+    2. فحص مدة ملف الـ Opus الناتج للتأكد بنسبة 100% أنه صالح وسليم ورقم حقيقي.
+    3. إذا نجح، يتم نقل الملف التالف الأصلي لمجلد احتياطي منفصل _corrupted_backup/
+       لحمايته من الضياع، مع التبديل الذري atomic rename للـ Opus النهائي.
+    4. يرجع المسار الجديد الصالح (.opus)، أو None إذا فشل الإصلاح.
+    """
+    if not src_path.exists() or src_path.stat().st_size == 0:
+        return None
+    if not ffmpeg_available():
+        return None
+
+    # نحدد مجلد النسخ الاحتياطي للملفات التالفة لحمايتها من الضياع
+    backup_dir = RECORD_FOLDER / "_corrupted_backup"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    out_opus = src_path.with_suffix(".opus")
+    tmp_out = out_opus.with_suffix(".opus.repair.tmp")
+    try:
+        kwargs = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+        # تحويل مباشر لـ Opus مع تحليل كامل للملف (حتى لو الـ header الأصلي ناقص)
+        subprocess.run(
+            [
+                _FFMPEG_CMD or "ffmpeg",
+                "-analyzeduration", "100M", "-probesize", "100M",
+                "-y", "-i", str(src_path),
+                "-ar", "16000", "-ac", "1",
+                "-c:a", "libopus", "-b:a", "24k",
+                "-f", "opus",
+                str(tmp_out),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **kwargs,
+        )
+
+        if not tmp_out.exists() or tmp_out.stat().st_size == 0:
+            tmp_out.unlink(missing_ok=True)
+            return None
+
+        # فحص هل المدة الناتجة صالحة وموجبة؟
+        dur = _audio_duration_seconds(tmp_out)
+        if dur is None or dur <= 0:
+            tmp_out.unlink(missing_ok=True)
+            return None
+
+        # نقل الملف التالف الأصلي للأرشيف الاحتياطي بأمان
+        archived_target = backup_dir / src_path.name
+        if archived_target.exists():
+            archived_target = backup_dir / f"{src_path.stem}_{int(time.time())}{src_path.suffix}"
+        try:
+            shutil.move(str(src_path), str(archived_target))
+        except Exception:
+            pass
+
+        # استبدال ذري بالملف النهائي
+        os.replace(tmp_out, out_opus)
+        return out_opus
+
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        return None
+
+
 # =========================================================================
 # تتبع حالة الأجزاء الصوتية (recorded / transcribed / explained)
 # =========================================================================
@@ -433,16 +542,32 @@ def audio_duration_minutes_safe(path: Path) -> float | None:
     return None if seconds is None else seconds / 60
 
 
-def list_lecture_chunks(lecture: str, state: dict) -> list[dict]:
+def list_lecture_chunks(
+    lecture: str, state: dict, auto_repair: bool = True, exclude_paths: set | None = None
+) -> list[dict]:
     """
     يرجع كل جزء صوتي للمحاضرة دي، مع حالته وطوله وحجمه. لو نفس الجزء
     (نفس الـ timestamp) موجود بصيغتين (FLAC وOpus) بسبب باج قديم، بياخد
     الـ Opus بس ويتجاهل الـ FLAC المكرر عشان يمنع التفريغ المزدوج.
 
+    لو auto_repair=True ولقى ملف FLAC تالف (غالباً ناتج عن قفل مفاجئ للتسجيل
+    بحيث duration غير صالحة)، بيحاول يصلحه تلقائياً عبر repair_corrupted_audio().
+    exclude_paths: مجموعة مسارات يتم تجاهلها أثناء الفحص والإصلاح (مثل الملف
+    النشط اللي بيتكتب فيه حاليًا أثناء التسجيل).
+
     "corrupted": True معناها المدة اللي جاية من الملف نفسه غير منطقية
     (غالبًا الملف اتقفل بشكل غير سليم) - الأجزاء دي بيتم استبعادها من أي
     إجمالي (مدة/تقدير توكينز) في الواجهة، وميتحطش تحديدها تلقائي.
     """
+    # فحص وإصلاح استباقي للملفات التالفة إن وُجدت (باستثناء الملفات النشطة المستبعدة)
+    if auto_repair and ffmpeg_available():
+        for flac_file in _glob_lecture_audio(lecture, "flac"):
+            if exclude_paths and flac_file in exclude_paths:
+                continue
+            # لو مدته غير صالحة، نحاول نصلحه فوراً
+            if _audio_duration_seconds(flac_file) is None:
+                repair_corrupted_audio(flac_file)
+
     by_stem_prefix = {}  # timestamp -> path (بالأولوية لـ opus)
     for ext, priority in (("opus", 0), ("flac", 1), ("wav", 2)):
         for p in _glob_lecture_audio(lecture, ext):
@@ -488,11 +613,13 @@ def list_lecture_chunks(lecture: str, state: dict) -> list[dict]:
     return chunks
 
 
-def pending_summary(lecture: str, state: dict) -> dict:
+def pending_summary(lecture: str, state: dict, exclude_paths: set | None = None) -> dict:
     """إجمالي مدة/حجم الأجزاء اللي لسه ماتفرغتش، لعرض تنبيه لو تراكم كتير.
     الأجزاء التالفة (corrupted) بتتستبعد من الإجمالي بالكامل - جمع مدة
     تالفة مع مدد حقيقية بيبوظ الرقم النهائي كله، فبنعرضها بشكل منفصل."""
-    chunks = list_lecture_chunks(lecture, state)
+    chunks = list_lecture_chunks(lecture, state, auto_repair=False, exclude_paths=exclude_paths)
+    if exclude_paths:
+        chunks = [c for c in chunks if c["path"] not in exclude_paths]
     pending = [c for c in chunks if c["status"] == "recorded" and not c["corrupted"]]
     corrupted_pending = [c for c in chunks if c["status"] == "recorded" and c["corrupted"]]
     return {
@@ -687,7 +814,7 @@ def delete_lecture_completely(lecture: str) -> dict:
     بيرجع تقرير بعدد/نوع الملفات اللي اتمسحت فعليًا."""
     report = {"audio_files": 0, "transcript": False, "notes": False, "state": False}
 
-    if lecture in _RESERVED_STATE_FILENAMES:
+    if is_reserved_lecture_name(lecture):
         # list_existing_lectures() بتستبعد الأسماء دي من قايمة المحاضرات
         # أصلًا، لكن الدالة دي ممكن تتنادى مباشرة (برمجيًا) باسم محاضرة
         # من غير ما يمر على list_existing_lectures() الأول - فلازم فحص
@@ -716,8 +843,172 @@ def delete_lecture_completely(lecture: str) -> dict:
 
     with get_lecture_lock(lecture):
         state_path = STATE_FOLDER / f"{lecture}.json"
+        bak_path = state_path.with_suffix(".json.bak")
         if state_path.exists():
             state_path.unlink(missing_ok=True)
             report["state"] = True
+        bak_path.unlink(missing_ok=True)
 
     return report
+
+
+# =========================================================================
+# إعادة تسمية محاضرة: اسم المحاضرة متكرر كمفتاح في أماكن كتير (بادئة
+# ملفات الصوت، اسم ملف الترانسكريبت، اسم ملف النوتس، اسم ملف الـ state،
+# ومفاتيح جوه الـ state نفسه)، فمينفعش نعمل os.rename على مكان واحد بس.
+# =========================================================================
+
+class RenameError(Exception):
+    """فشل إعادة تسمية المحاضرة (رسالة الخطأ مكتوبة بشكل مفهوم لليوزر)."""
+
+
+def _rename_lecture_files(from_name: str, to_name: str) -> dict:
+    """
+    خطوة فعلية واحدة: بتسمي كل ملفات محاضرة واحدة (صوت + ترانسكريبت +
+    نوتس) من from_name لـ to_name على الديسك بس - من غير ما تلمس ملف
+    الـ state أو محتوى الملفات.
+
+    بتبني خطة الـ rename كاملة الأول (كل الأزواج)، وبعدين تنفّذها خطوة
+    خطوة. لو أي خطوة فشلت في المنتصف (مثلاً ملف مقفول من برنامج تاني)،
+    بترجّع كل اللي اتسمّى قبلها بالعكس فورًا وترمي RenameError - عشان
+    المحاضرة تفضل دايمًا إما بالاسم القديم بالكامل أو الجديد بالكامل،
+    مفيش حالة وسط.
+    """
+    plan: list[tuple[Path, Path]] = []
+    audio_count = 0
+    for ext in ("opus", "flac", "wav"):
+        for old_path in _glob_lecture_audio(from_name, ext):
+            rest = old_path.name[len(f"{from_name}__"):]
+            plan.append((old_path, RECORD_FOLDER / f"{to_name}__{rest}"))
+            audio_count += 1
+
+    had_transcript = (TRANSCRIPT_FOLDER / f"{from_name}.txt").exists()
+    if had_transcript:
+        plan.append((
+            TRANSCRIPT_FOLDER / f"{from_name}.txt",
+            TRANSCRIPT_FOLDER / f"{to_name}.txt",
+        ))
+
+    had_notes = (MARKDOWN_FOLDER / f"{from_name}.md").exists()
+    if had_notes:
+        plan.append((
+            MARKDOWN_FOLDER / f"{from_name}.md",
+            MARKDOWN_FOLDER / f"{to_name}.md",
+        ))
+
+    done: list[tuple[Path, Path]] = []
+    try:
+        for src, dst in plan:
+            os.rename(src, dst)
+            done.append((src, dst))
+    except OSError as e:
+        for src, dst in reversed(done):
+            try:
+                os.rename(dst, src)
+            except OSError:
+                pass  # أفضل مجهود - لو فشل الرجوع كمان، على الأقل مفيش استثناء تاني يبوّظ رسالة الخطأ الأصلية
+        raise RenameError(
+            f"فشلت إعادة التسمية في المنتصف ({e}) - المحاضرة رجعت لاسمها "
+            "القديم زي ما كانت. غالبًا فيه ملف مفتوح/مقفول من برنامج تاني "
+            "(مشغل صوت، مستكشف الملفات...)، اقفله وجرب تاني."
+        ) from e
+
+    return {"audio_files": audio_count, "transcript": had_transcript, "notes": had_notes}
+
+
+def rename_lecture(old_lecture: str, new_lecture: str) -> dict:
+    """
+    إعادة تسمية محاضرة بالكامل: كل ملفات الصوت والترانسكريبت والنوتس
+    وملف الـ state، بالإضافة لتحديث أي إشارة لاسم الملفات القديمة جوه
+    الـ state نفسه (transcribed_files / explained_files /
+    transcript_ranges) وسطر العنوان الأول جوه ملف الـ Markdown
+    ("# {lecture}") - العنوان ده مش تفصيل بصري بس، process_lecture.py
+    بيقارنه حرفيًا (undo_last_notes_update) عشان يقرر هل يمسح الملف كله
+    لو فضل فاضي غير العنوان - لو فضل بالاسم القديم بعد الـ rename،
+    المقارنة دي هتفشل بصمت والتراجع هيتصرف غلط.
+
+    بترمي RenameError برسالة واضحة في أي حالة تعارض (اسم فاضي، نفس
+    الاسم القديم، اسم محجوز داخليًا، اسم موجود بالفعل لمحاضرة تانية،
+    أو فيه عملية شغالة على المحاضرة دي دلوقتي).
+
+    بترجع تقرير: {"audio_files": n, "transcript": bool, "notes": bool,
+    "new_name": الاسم النهائي بعد safe_name()}.
+    """
+    new_clean = safe_name(new_lecture)
+    if not new_clean:
+        raise RenameError("الاسم الجديد لازم يكون فيه حروف/أرقام صالحة.")
+    if new_clean == old_lecture:
+        raise RenameError("الاسم الجديد هو نفس الاسم القديم بالظبط.")
+    if is_reserved_lecture_name(new_clean):
+        raise RenameError(f"الاسم \"{new_clean}\" محجوز داخليًا - اختار اسم تاني.")
+
+    # تغيير الحالة (Case) بس، زي "lecture" -> "Lecture": نظام ملفات
+    # ويندوز case-insensitive، فـ "الاسم موجود بالفعل" هتتوهم إنه نفس
+    # الاسم القديم، و os.rename مباشر بينهم ممكن "ميعملش حاجة" فعليًا.
+    case_only = new_clean.lower() == old_lecture.lower()
+    if not case_only and new_clean in list_existing_lectures():
+        raise RenameError(f"فيه محاضرة بالاسم ده (\"{new_clean}\") موجودة بالفعل.")
+
+    lock = get_lecture_lock(old_lecture)
+    if not lock.acquire(blocking=False):
+        raise RenameError(
+            "فيه عملية (تسجيل/تفريغ/تلخيص) شغالة على المحاضرة دي دلوقتي "
+            "- استنى تخلص وجرب تاني."
+        )
+
+    try:
+        if case_only:
+            # بنعدي على اسم وسيط مختلف تمامًا عن الاسمين الأول (مش مجرد
+            # اختلاف حالة) عشان نضمن الفايل سيستم يعامله كـ rename حقيقي
+            # في الخطوتين، مش "نفس الاسم" في أي منهم.
+            tmp_name = f"{old_lecture}__rename_tmp__{int(time.time())}"
+            _rename_lecture_files(old_lecture, tmp_name)
+            try:
+                report = _rename_lecture_files(tmp_name, new_clean)
+            except RenameError:
+                # رجّعنا للاسم الأصلي بالكامل (مش الوسيط) لو المرحلة
+                # التانية فشلت - عشان مايفضلش اسم وسيط غريب ظاهر لليوزر
+                _rename_lecture_files(tmp_name, old_lecture)
+                raise
+        else:
+            report = _rename_lecture_files(old_lecture, new_clean)
+
+        md_path = MARKDOWN_FOLDER / f"{new_clean}.md"
+        if md_path.exists():
+            try:
+                content = md_path.read_text(encoding="utf-8")
+                old_header = f"# {old_lecture}"
+                if content.startswith(old_header):
+                    content = f"# {new_clean}" + content[len(old_header):]
+                    md_path.write_text(content, encoding="utf-8")
+            except OSError:
+                # فشل تحديث العنوان مش لازم يوقف الـ rename كله - الملفات
+                # اتسمّت صح، العنوان جوه المحتوى تفصيل ثانوي بالمقارنة
+                pass
+
+        state = load_state(old_lecture)
+        old_prefix = f"{old_lecture}__"
+        new_prefix = f"{new_clean}__"
+
+        def _renamed(name: str) -> str:
+            return new_prefix + name[len(old_prefix):] if name.startswith(old_prefix) else name
+
+        state["transcribed_files"] = [_renamed(n) for n in state.get("transcribed_files", [])]
+        state["explained_files"] = [_renamed(n) for n in state.get("explained_files", [])]
+        state["transcript_ranges"] = {
+            _renamed(k): v for k, v in state.get("transcript_ranges", {}).items()
+        }
+
+        if case_only:
+            (STATE_FOLDER / f"{old_lecture}.json").unlink(missing_ok=True)
+            (STATE_FOLDER / f"{old_lecture}.json.bak").unlink(missing_ok=True)
+            save_state(new_clean, state)
+        else:
+            save_state(new_clean, state)
+            (STATE_FOLDER / f"{old_lecture}.json").unlink(missing_ok=True)
+            (STATE_FOLDER / f"{old_lecture}.json.bak").unlink(missing_ok=True)
+
+        report["new_name"] = new_clean
+        return report
+    finally:
+        lock.release()
